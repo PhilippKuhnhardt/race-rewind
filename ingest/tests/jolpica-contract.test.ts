@@ -174,6 +174,10 @@ describe('Jolpica contract failure handling', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'jolpica-contract-'));
     const dbPath = path.join(dir, 'test.sqlite');
     copyFileSync('data/race-rewind.sqlite', dbPath);
+    // Finished rounds are skipped without API calls, so reopen the fixture round.
+    const seed = createClient({ url: `file:${dbPath}` });
+    await seed.execute({ sql: 'DELETE FROM race_results WHERE race_number = ?', args: [schedule.data.events[0].round.race_number] });
+    seed.close();
     vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
       url.includes('/schedules/') ? schedule : { data: { available_results: [{ type: 'R' }] } },
     )));
@@ -240,6 +244,62 @@ describe('Jolpica backfill of new drivers', () => {
       const standingRows = await check.execute({ sql: 'SELECT position FROM driver_standings WHERE race_number = ? AND driver_id = ?', args: [raceNumber, driver.id] });
       expect(standingRows.rows).toHaveLength(1);
       check.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe('Jolpica backfill request usage', () => {
+  it.skipIf(skipIfNoDb() !== null)('skips finished rounds without calling the API', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'jolpica-skip-'));
+    const dbPath = path.join(dir, 'test.sqlite');
+    copyFileSync('data/race-rewind.sqlite', dbPath);
+    const fetchMock = vi.fn(async (url: string) => Response.json(
+      url.includes('/schedules/') ? schedule : { data: { available_results: [{ code: 'R' }] } },
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const result = await backfillJolpicaApi({ dbPath, seasons: [2026], requestBudget: 10, minDelayMs: 1, now: new Date('2026-10-13') });
+      expect(result).toMatchObject({ changed: false, requestsUsed: 1 });
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([expect.stringContaining('/schedules/2026/')]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it.skipIf(skipIfNoDb() !== null)('replaces standings carried over from before the race', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'jolpica-standings-'));
+    const dbPath = path.join(dir, 'test.sqlite');
+    copyFileSync('data/race-rewind.sqlite', dbPath);
+    const raceNumber = schedule.data.events[0].round.race_number;
+    const seed = createClient({ url: `file:${dbPath}` });
+    await seed.execute({ sql: 'DELETE FROM race_results WHERE race_number = ?', args: [raceNumber] });
+    await seed.execute({
+      sql: "DELETE FROM session_entries WHERE session_id IN (SELECT id FROM sessions WHERE race_number = ? AND type = 'R')",
+      args: [raceNumber],
+    });
+    // Simulate a stale pre-race table: every driver on 1 point.
+    await seed.execute({ sql: 'UPDATE driver_standings SET points = 1 WHERE race_number = ?', args: [raceNumber] });
+    seed.close();
+
+    const leader = standings.MRData.StandingsTable.StandingsLists[0].DriverStandings[0];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+      url.includes('/schedules/') ? schedule
+        : url.includes('/driverstandings/') ? standings
+          : url.includes('/constructorstandings/') ? { MRData: { StandingsTable: { StandingsLists: [{ ConstructorStandings: [] }] } } }
+            : /\/results\/[^/]+\/R\/$/.test(url) ? results
+              : { data: { available_results: [{ code: 'R' }] } },
+    )));
+    try {
+      const result = await backfillJolpicaApi({ dbPath, seasons: [2026], requestBudget: 10, minDelayMs: 1, now: new Date('2026-10-13') });
+      expect(result).toMatchObject({ changed: true, raceResultsAdded: true });
+
+      const check = createClient({ url: `file:${dbPath}` });
+      const rows = (await check.execute({ sql: 'SELECT points FROM driver_standings WHERE race_number = ? ORDER BY position', args: [raceNumber] })).rows;
+      check.close();
+      expect(rows).toHaveLength(standings.MRData.StandingsTable.StandingsLists[0].DriverStandings.length);
+      expect(rows[0].points).toBe(parseFloat(leader.points));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

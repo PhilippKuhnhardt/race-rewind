@@ -15,6 +15,10 @@ export type JolpicaFetchOptions = {
   baseUrl?: string;
   requestBudget?: number;
   minDelayMs?: number;
+  /** How often a 429 is retried after waiting out its Retry-After. */
+  maxRateLimitRetries?: number;
+  /** Longest Retry-After the client is willing to wait for, in seconds. */
+  maxRetryAfterSeconds?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -38,6 +42,8 @@ export class JolpicaClient {
   private readonly baseUrl: string;
   private readonly requestBudget: number;
   private readonly minDelayMs: number;
+  private readonly maxRateLimitRetries: number;
+  private readonly maxRetryAfterSeconds: number;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -49,6 +55,8 @@ export class JolpicaClient {
     this.baseUrl = options.baseUrl ?? JOLPICA_API_BASE_URL;
     this.requestBudget = options.requestBudget ?? 250;
     this.minDelayMs = options.minDelayMs ?? 500;
+    this.maxRateLimitRetries = options.maxRateLimitRetries ?? 2;
+    this.maxRetryAfterSeconds = options.maxRetryAfterSeconds ?? 90;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
@@ -59,28 +67,25 @@ export class JolpicaClient {
   }
 
   async getJson<T>(path: string, schema: z.ZodType<T>): Promise<T> {
-    if (this.used >= this.requestBudget) {
-      throw new JolpicaRequestBudgetError(`Jolpica API request budget exhausted (${this.requestBudget})`);
-    }
-
-    const elapsed = this.now() - this.lastRequestAt;
-    if (this.lastRequestAt > 0 && elapsed < this.minDelayMs) {
-      await this.sleep(this.minDelayMs - elapsed);
-    }
-
     const url = path.startsWith('http') ? path : `${this.baseUrl}${path}`;
-    this.used += 1;
-    this.lastRequestAt = this.now();
-    const response = await this.fetchImpl(url, { headers: JOLPICA_HEADERS });
+    let response = await this.request(url);
 
-    if (response.status === 429) {
+    // Jolpica throttles bursts with a short Retry-After. Waiting it out keeps a
+    // run going instead of abandoning every round after the throttled one.
+    for (let attempt = 0; response.status === 429; attempt++) {
       this.rateLimited = true;
       const retryAfter = response.headers.get('retry-after');
-      throw new JolpicaRateLimitError(
-        retryAfter
-          ? `Jolpica API rate-limited request; retry after ${retryAfter}`
-          : 'Jolpica API rate-limited request',
-      );
+      const waitSeconds = retryAfter == null ? NaN : Number(retryAfter);
+      if (attempt >= this.maxRateLimitRetries || !Number.isFinite(waitSeconds) || waitSeconds > this.maxRetryAfterSeconds) {
+        throw new JolpicaRateLimitError(
+          retryAfter
+            ? `Jolpica API rate-limited request; retry after ${retryAfter}`
+            : 'Jolpica API rate-limited request',
+        );
+      }
+      console.warn(`Jolpica API rate-limited request; waiting ${waitSeconds}s before retrying (${url})`);
+      await this.sleep(Math.max(waitSeconds, 1) * 1000);
+      response = await this.request(url);
     }
 
     if (!response.ok) {
@@ -93,6 +98,21 @@ export class JolpicaClient {
       throw new Error(`Jolpica API contract violation (${url}): ${issues}`);
     }
     return result.data;
+  }
+
+  private async request(url: string): Promise<Response> {
+    if (this.used >= this.requestBudget) {
+      throw new JolpicaRequestBudgetError(`Jolpica API request budget exhausted (${this.requestBudget})`);
+    }
+
+    const elapsed = this.now() - this.lastRequestAt;
+    if (this.lastRequestAt > 0 && elapsed < this.minDelayMs) {
+      await this.sleep(this.minDelayMs - elapsed);
+    }
+
+    this.used += 1;
+    this.lastRequestAt = this.now();
+    return this.fetchImpl(url, { headers: JOLPICA_HEADERS });
   }
 }
 

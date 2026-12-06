@@ -48,6 +48,36 @@ describe('Jolpica API rate-limited client', () => {
     await expect(client.getJson('/limited', z.object({ ok: z.boolean() }))).rejects.toBeInstanceOf(JolpicaRateLimitError);
     expect(client.rateLimited).toBe(true);
   });
+
+  it('waits out a short Retry-After and retries', async () => {
+    const sleeps: number[] = [];
+    let calls = 0;
+    const client = new JolpicaClient({
+      requestBudget: 5,
+      minDelayMs: 0,
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetchImpl: async () => (++calls === 1
+        ? new Response('{}', { status: 429, headers: { 'retry-after': '30' } })
+        : Response.json({ ok: true })),
+    });
+
+    await expect(client.getJson('/limited', z.object({ ok: z.boolean() }))).resolves.toEqual({ ok: true });
+    expect(sleeps).toContain(30_000);
+    expect(client.requestsUsed).toBe(2);
+  });
+
+  it('gives up after the retry limit', async () => {
+    const client = new JolpicaClient({
+      requestBudget: 10,
+      minDelayMs: 0,
+      maxRateLimitRetries: 2,
+      sleep: async () => {},
+      fetchImpl: async () => new Response('{}', { status: 429, headers: { 'retry-after': '5' } }),
+    });
+
+    await expect(client.getJson('/limited', z.object({ ok: z.boolean() }))).rejects.toBeInstanceOf(JolpicaRateLimitError);
+    expect(client.requestsUsed).toBe(3);
+  });
 });
 
 describe('Jolpica backfill helpers', () => {
