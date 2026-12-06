@@ -90,6 +90,9 @@ export async function backfillJolpicaApi(args: Args): Promise<BackfillResult> {
         try {
           const { race: localRace, didChange: didUpdateRace } = await ensureRaceAndSessions(db, season, event, indexes);
           changed ||= didUpdateRace;
+          // Finished rounds need no API calls. Asking about every past round
+          // spent the run's Jolpica allowance before reaching the newest ones.
+          if (await isRoundComplete(client, localRace)) continue;
           const available = await api.getJson(`/f1/alpha/results/${event.round.id}/`, availableResultsResponseSchema);
           const neededTypes = await resultTypesToFetch(available.data.available_results, localRace.raceNumber, client);
           const payloads: AlphaResultResponse[] = [];
@@ -268,6 +271,16 @@ async function ensureCircuit(db: Db, event: ScheduleEvent, indexes: LocalIndexes
 function firstRaceDate(event: ScheduleEvent): string {
   const raceGroup = event.schedule.find(group => group.code === 'R') ?? event.schedule.find(group => group.timestamp);
   return raceGroup?.timestamp?.slice(0, 10) ?? new Date().toISOString().slice(0, 10);
+}
+
+export async function isRoundComplete(
+  client: Client,
+  race: { raceNumber: number; hasSprint: number | null },
+): Promise<boolean> {
+  if (!await hasRows(client, 'race_results', race.raceNumber)) return false;
+  if (!await hasRows(client, 'qualifying_results', race.raceNumber)) return false;
+  if (race.hasSprint && !await hasRows(client, 'sprint_results', race.raceNumber)) return false;
+  return true;
 }
 
 async function resultTypesToFetch(
@@ -459,49 +472,49 @@ async function insertStandings(
   raceNumber: number,
   indexes: LocalIndexes,
 ) {
-  if (!await hasRowsRaw(db, schema.driverStandings, raceNumber)) {
-    const standings = await api.getJson(`/ergast/f1/${season}/${round}/driverstandings/`, driverStandingsResponseSchema);
-    const rows = standings.MRData.StandingsTable.StandingsLists[0]?.DriverStandings.map((row) => {
-      const driver = resolveDriver(null, row.Driver.code, row.Driver.givenName, row.Driver.familyName, indexes);
-      const constructor = row.Constructors[0];
-      const team = constructor ? resolveTeam(null, constructor.name, indexes) : null;
-      return {
-        raceNumber,
-        driverId: driver.id,
-        teamId: team?.id ?? null,
-        position: parseInt(row.position, 10),
-        points: parseFloat(row.points),
-        winCount: parseInt(row.wins, 10),
-        highestFinish: null,
-        isEligible: 1,
-        adjustmentType: 0,
-      };
-    }) ?? [];
-    if (rows.length) await db.insert(schema.driverStandings).values(rows as [typeof rows[number], ...typeof rows]);
+  // Standings are only fetched right after this round's race result was added,
+  // so any rows already stored for the round predate the race (the CSV dump
+  // can carry the previous round's table forward) and must be replaced.
+  const driverStandings = await api.getJson(`/ergast/f1/${season}/${round}/driverstandings/`, driverStandingsResponseSchema);
+  const driverRows = driverStandings.MRData.StandingsTable.StandingsLists[0]?.DriverStandings.map((row) => {
+    const driver = resolveDriver(null, row.Driver.code, row.Driver.givenName, row.Driver.familyName, indexes);
+    const constructor = row.Constructors[0];
+    const team = constructor ? resolveTeam(null, constructor.name, indexes) : null;
+    return {
+      raceNumber,
+      driverId: driver.id,
+      teamId: team?.id ?? null,
+      position: parseInt(row.position, 10),
+      points: parseFloat(row.points),
+      winCount: parseInt(row.wins, 10),
+      highestFinish: null,
+      isEligible: 1,
+      adjustmentType: 0,
+    };
+  }) ?? [];
+  if (driverRows.length) {
+    await db.delete(schema.driverStandings).where(eq(schema.driverStandings.raceNumber, raceNumber));
+    await db.insert(schema.driverStandings).values(driverRows as [typeof driverRows[number], ...typeof driverRows]);
   }
 
-  if (!await hasRowsRaw(db, schema.teamStandings, raceNumber)) {
-    const standings = await api.getJson(`/ergast/f1/${season}/${round}/constructorstandings/`, constructorStandingsResponseSchema);
-    const rows = standings.MRData.StandingsTable.StandingsLists[0]?.ConstructorStandings.map((row) => {
-      const team = resolveTeam(null, row.Constructor.name, indexes);
-      return {
-        raceNumber,
-        teamId: team.id,
-        position: parseInt(row.position, 10),
-        points: parseFloat(row.points),
-        winCount: parseInt(row.wins, 10),
-        highestFinish: null,
-        isEligible: 1,
-        adjustmentType: 0,
-      };
-    }) ?? [];
-    if (rows.length) await db.insert(schema.teamStandings).values(rows as [typeof rows[number], ...typeof rows]);
+  const teamStandings = await api.getJson(`/ergast/f1/${season}/${round}/constructorstandings/`, constructorStandingsResponseSchema);
+  const teamRows = teamStandings.MRData.StandingsTable.StandingsLists[0]?.ConstructorStandings.map((row) => {
+    const team = resolveTeam(null, row.Constructor.name, indexes);
+    return {
+      raceNumber,
+      teamId: team.id,
+      position: parseInt(row.position, 10),
+      points: parseFloat(row.points),
+      winCount: parseInt(row.wins, 10),
+      highestFinish: null,
+      isEligible: 1,
+      adjustmentType: 0,
+    };
+  }) ?? [];
+  if (teamRows.length) {
+    await db.delete(schema.teamStandings).where(eq(schema.teamStandings.raceNumber, raceNumber));
+    await db.insert(schema.teamStandings).values(teamRows as [typeof teamRows[number], ...typeof teamRows]);
   }
-}
-
-async function hasRowsRaw(db: Db, table: typeof schema.driverStandings | typeof schema.teamStandings, raceNumber: number): Promise<boolean> {
-  const row = await db.select({ raceNumber: table.raceNumber }).from(table).where(eq(table.raceNumber, raceNumber)).get();
-  return row != null;
 }
 
 /**
